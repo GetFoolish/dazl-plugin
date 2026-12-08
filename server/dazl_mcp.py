@@ -20,8 +20,10 @@ def last_json(text):
     return None
 
 def load():
-    try: return json.load(open(STORE))
+    try: leads = json.load(open(STORE))
     except Exception: return []
+    for i, l in enumerate(leads): l.setdefault("id", "old%d" % i); l.setdefault("review", None)
+    return leads
 
 def keep(leads):
     os.makedirs(HOME, exist_ok=True); tmp = STORE + ".tmp"
@@ -131,10 +133,11 @@ def save_lead(a):
             if box == "exists": email_state = "mailbox confirmed by its mail server"
             else: return {"saved": False, "refused": f"the email is not on the page given and its mail server answered '{box}'. Save the lead without an email, or find a published one with site_contacts."}
     leads = [l for l in load() if not (l["company"].lower() == a["company"].lower() and l["evidence_url"] == a["evidence_url"])]
-    lead = {k: a.get(k) for k in ("sign", "company", "website", "person", "role", "evidence_url", "evidence_quote", "evidence_date", "why_now", "opener", "request")}
+    lead = {"id": new_id(), "review": None}
+    lead.update({k: a.get(k) for k in ("sign", "company", "website", "person", "role", "evidence_url", "evidence_quote", "evidence_date", "why_now", "opener", "request")})
     lead.update({"phone": phone or None, "phone_source_url": (phone_src or a["evidence_url"]) if phone else None, "conditions_shown": shown, "email": email or None, "email_confirmed": email_state, "checked_at": time.strftime("%Y-%m-%d %H:%M"), "checks": {"quote_on_page": True, "company_on_page": True, "date_on_page": True, "conditions_checked": len(shown)}})
     leads.append(lead); keep(leads)
-    return {"saved": True, "sign": sign, "email_confirmed": email_state, "conditions_checked": len(shown), "leads_saved": len(leads)}
+    return {"saved": True, "id": lead["id"], "sign": sign, "email_confirmed": email_state, "conditions_checked": len(shown), "leads_saved": len(leads)}
 
 sys.path.insert(0, BIN)
 import safefetch, urllib.request
@@ -163,6 +166,24 @@ def on_record(url, texts):
     if not body: return got
     flat = " ".join(body.split()).lower()
     return {t: " ".join(t.split()).lower() in flat for t in texts}
+
+def new_id(): return "%x" % int(time.time() * 1000)
+
+def checked_contacts(a, default_url):
+    """Email and phone as kept: each only when printed on its source page (or, for an email, confirmed by its mail server)."""
+    out = {"email": None, "email_confirmed": "none", "phone": None, "phone_source_url": None}
+    phone, src = (a.get("phone") or "").strip(), (a.get("phone_source_url") or "").strip() or default_url
+    if phone:
+        if not (last_json(run("checkproof", src, "--phone", phone)) or {}).get("phone_on_page"): return {"refused": "the phone number is not on the page given in phone_source_url"}
+        out.update(phone=phone, phone_source_url=src)
+    email, esrc = (a.get("email") or "").strip(), (a.get("email_source_url") or "").strip()
+    if email:
+        if esrc and (last_json(run("checkproof", esrc, "--email", email)) or {}).get("email_on_page"): out.update(email=email, email_confirmed="published on " + esrc)
+        else:
+            box = (last_json(check_email({"email": email})) or {}).get("mailbox")
+            if box != "exists": return {"refused": f"the email is not on the page given and its mail server answered '{box}'. Leave it out, or find a published one with site_contacts."}
+            out.update(email=email, email_confirmed="mailbox confirmed by its mail server")
+    return out
 
 RECORDS = ("permit", "licence", "tender", "filing", "registration", "planning application")
 
@@ -193,22 +214,57 @@ def save_record(a):
         shown.append({"condition": c.get("condition"), "shown_by": cq, "url": cu})
     if not (shown or a.get("request_has_no_conditions") is True):
         return {"saved": False, "refused": "pass each condition of the request in conditions, with the words from the record that show it"}
+    company, who = (a.get("company") or "").strip(), None
+    if company:
+        cs, cu = " ".join(str(a.get("company_shown_by") or "").split()), (a.get("company_source_url") or a["record_url"])
+        got = on_record(cu, [company] + ([cs] if cs else []))
+        if not got or not got.get(company): return {"saved": False, "refused": f"the company name is not printed on {cu}. Give the page that ties this name to this address in company_source_url, or leave company out."}
+        who = cu
+    contact = checked_contacts(a, a["record_url"])
+    if "refused" in contact: return {"saved": False, **contact}
     leads = [l for l in load() if not (l.get("subject") == subject and l["evidence_url"] == a["record_url"])]
-    leads.append({"sign": a["record_type"], "company": a.get("company") or subject, "subject": subject, "evidence_url": a["record_url"], "evidence_quote": text,
-                  "evidence_date": when.isoformat(), "why_now": a["why_now"], "opener": a.get("opener"), "request": a.get("request"), "website": None, "person": None, "role": None,
-                  "email": None, "email_confirmed": "none", "phone": None, "conditions_shown": shown, "checked_at": time.strftime("%Y-%m-%d %H:%M"),
+    leads.append({"id": new_id(), "review": None, "company_source_url": who, **contact, "sign": a["record_type"], "company": company or subject, "subject": subject, "evidence_url": a["record_url"], "evidence_quote": text,
+                  "evidence_date": when.isoformat(), "why_now": a["why_now"], "opener": a.get("opener"), "request": a.get("request"), "website": a.get("website"), "person": None, "role": None, "conditions_shown": shown, "checked_at": time.strftime("%Y-%m-%d %H:%M"),
                   "checks": {"subject_on_record": True, "text_on_record": True, "date_on_record": True, "conditions_checked": len(shown)}})
     keep(leads)
-    return {"saved": True, "kind": a["record_type"], "conditions_checked": len(shown), "leads_saved": len(leads),
-            "note": "a record names a place or reference, not a buyer. Tell the person who to ask for, or find the applicant and add a normal lead."}
+    out = {"saved": True, "id": leads[-1]["id"], "kind": a["record_type"], "conditions_checked": len(shown), "leads_saved": len(leads)}
+    if not company: out["next"] = "this record names a place, not a buyer. Find who is behind it (search the address and any name in the record, read the result with read_page), then save it again with company and company_source_url, and a phone or email from site_contacts."
+    return out
+
+def review_queue(a):
+    """Leads not yet judged, each with the passage dazl reads around its evidence today, for an independent reviewer."""
+    out = []
+    for l in load():
+        if l.get("review"): continue
+        near = read_page({"url": l["evidence_url"], "find": (l["evidence_quote"] or "")[:40], "max_chars": 1500})
+        out.append({"id": l.get("id"), "request": l.get("request"), "company": l["company"], "kind": l.get("sign"), "claimed_reason": l["why_now"], "quote": l["evidence_quote"],
+                    "date": l["evidence_date"], "page": l["evidence_url"], "conditions": l.get("conditions_shown"), "passage_now": near})
+    return {"to_review": len(out), "leads": out[:int(a.get("limit", 10))],
+            "judge_each_on": ["Does the passage, read on its own, state the claimed reason about THIS company (not another, not a general remark)?",
+                              "Is the reason current: something happening now or ahead, not a past event already finished?",
+                              "Would the person who made the request plausibly sell to this company because of it?",
+                              "Do the conditions' words really show the conditions, in context?"]}
+
+def review_verdict(a):
+    v = (a.get("verdict") or "").lower()
+    if v not in ("pass", "fail"): return {"recorded": False, "refused": "verdict must be pass or fail"}
+    if len((a.get("because") or "").split()) < 6: return {"recorded": False, "refused": "say why in a sentence, naming what the passage does or does not state"}
+    leads = load(); hit = [l for l in leads if l.get("id") == a.get("id")]
+    if not hit: return {"recorded": False, "refused": "no lead with that id"}
+    hit[0]["review"] = {"verdict": v, "because": a["because"], "at": time.strftime("%Y-%m-%d %H:%M")}; keep(leads)
+    return {"recorded": True, "passed": sum(1 for l in leads if (l.get("review") or {}).get("verdict") == "pass"), "failed": sum(1 for l in leads if (l.get("review") or {}).get("verdict") == "fail"),
+            "unreviewed": sum(1 for l in leads if not l.get("review"))}
 
 def my_leads(a):
-    leads = load()
-    return {"count": len(leads), "with_confirmed_email": sum(1 for l in leads if l.get("email")), "leads": leads[-int(a.get("last", 50)):]}
+    leads = load(); state = lambda l: (l.get("review") or {}).get("verdict") or "unreviewed"
+    shown = [l for l in leads if state(l) != "fail" or a.get("include_failed")]
+    return {"passed_review": sum(1 for l in leads if state(l) == "pass"), "unreviewed": sum(1 for l in leads if state(l) == "unreviewed"), "failed_review": sum(1 for l in leads if state(l) == "fail"),
+            "with_confirmed_email": sum(1 for l in shown if l.get("email")), "with_phone": sum(1 for l in shown if l.get("phone")),
+            "note": "present only leads that passed review as dazl leads; show unreviewed ones separately as unreviewed", "leads": shown[-int(a.get("last", 50)):]}
 
 def export_leads(a):
-    leads = load(); path = os.path.join(HOME, "leads-" + time.strftime("%Y%m%d-%H%M") + ".csv"); os.makedirs(HOME, exist_ok=True)
-    cols = ["sign", "company", "website", "person", "role", "email", "email_confirmed", "phone", "evidence_date", "evidence_quote", "evidence_url", "why_now", "opener", "checked_at"]
+    leads = [dict(l, review=(l.get("review") or {}).get("verdict") or "unreviewed") for l in load() if (l.get("review") or {}).get("verdict") != "fail"]; path = os.path.join(HOME, "leads-" + time.strftime("%Y%m%d-%H%M") + ".csv"); os.makedirs(HOME, exist_ok=True)
+    cols = ["review", "sign", "company", "website", "person", "role", "email", "email_confirmed", "phone", "evidence_date", "evidence_quote", "evidence_url", "why_now", "opener", "checked_at"]
     with open(path, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore"); w.writeheader(); w.writerows(leads)
     return {"file": path, "leads": len(leads)}
@@ -229,9 +285,12 @@ TOOLS = {
  "save_record": (save_record, "Keep a lead that is a dated public record instead of an announcement: a building permit, licence application, tender or filing. dazl re-reads record_url and refuses it unless the subject (address or reference), the record's own wording and its date are all printed there, within 45 days.",
                S(record_type=({"type": "string", "enum": list(RECORDS)}, True), subject=({"type": "string", "description": "address or reference number, exactly as printed"}, True), record_url=(T, True),
                  record_text=({"type": "string", "description": "the record's own description, copied exactly"}, True), record_date=({"type": "string", "description": "YYYY-MM-DD"}, True), why_now=(T, True),
-                 date_as_printed=(T, False), company=(T, False), opener=(T, False), request=(T, False), request_has_no_conditions=({"type": "boolean"}, False),
+                 date_as_printed=(T, False), company=(T, False), company_source_url=({"type": "string", "description": "the page that ties the company's name to this address or reference"}, False), website=(T, False),
+                 phone=(T, False), phone_source_url=(T, False), email=(T, False), email_source_url=(T, False), opener=(T, False), request=(T, False), request_has_no_conditions=({"type": "boolean"}, False),
                  conditions=({"type": "array", "items": {"type": "object", "properties": {"condition": T, "shown_by": T, "url": T}, "required": ["condition", "shown_by"]}}, False))),
- "my_leads": (my_leads, "The leads dazl has checked and kept for this person, oldest first.", S(last=({"type": "integer"}, False))),
+ "review_queue": (review_queue, "For the independent reviewer: the kept leads not yet judged, each with the passage dazl reads on its evidence page now and the questions to judge it on.", S(limit=({"type": "integer"}, False))),
+ "review_verdict": (review_verdict, "For the independent reviewer: record pass or fail for one lead, with the reason. A failed lead is no longer shown or exported.", S(id=(T, True), verdict=({"type": "string", "enum": ["pass", "fail"]}, True), because=(T, True))),
+ "my_leads": (my_leads, "The leads dazl has checked and kept for this person, oldest first, with how many passed independent review. Failed ones are left out.", S(last=({"type": "integer"}, False), include_failed=({"type": "boolean"}, False))),
  "export_leads": (export_leads, "Write every kept lead to a spreadsheet file (CSV) on this computer and return its path.", S()),
 }
 
@@ -239,7 +298,7 @@ def answer(msg):
     m, i = msg.get("method"), msg.get("id")
     if m == "initialize":
         return {"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": msg.get("params", {}).get("protocolVersion", "2024-11-05"),
-                "capabilities": {"tools": {}}, "serverInfo": {"name": "dazl", "version": "0.4.0"}}}
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "dazl", "version": "0.5.0"}}}
     if m == "tools/list":
         return {"jsonrpc": "2.0", "id": i, "result": {"tools": [{"name": n, "description": d, "inputSchema": s} for n, (_, d, s) in TOOLS.items()]}}
     if m == "tools/call":

@@ -33,7 +33,13 @@ once `save_lead` accepts it; never present one that was refused or never saved.
    permit and licence searches, procurement sites). Keep one with `save_record`: the address or reference, the
    record's own wording and its date, from the page or data file that prints them. Then say who to ask for at that
    address, or find the applicant and save a normal lead too.
-8. Finish with `my_leads` and show the person the saved leads: company, the dated reason in their words, the page,
+8. A record names a place, not a buyer. For each saved record, find who is behind it: search the address and any
+   name in the record, read the result, then `save_record` again with `company` and `company_source_url` (the
+   page that ties the name to the address), and a phone or email from `site_contacts`. If you cannot find who,
+   say so and give the address as the lead.
+9. Hand the kept leads to the `lead-reviewer` agent (dazl's independent reviewer) and wait for it. Do not review
+   them yourself and do not argue with its verdicts. If you cannot start the agent, say the leads are unreviewed.
+10. Finish with `my_leads` and show the person the leads that passed review: company, the dated reason in their words, the page,
    the email and how it was confirmed, and a two-sentence opener that refers to the reason. Say how many candidates
    you dropped and why. Offer `export_leads` for a spreadsheet.
 
