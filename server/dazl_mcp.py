@@ -27,8 +27,43 @@ def keep(leads):
     os.makedirs(HOME, exist_ok=True); tmp = STORE + ".tmp"
     json.dump(leads, open(tmp, "w"), indent=1); os.replace(tmp, STORE)
 
-def read_page(a): return run("readpage", a["url"], "--max", str(min(int(a.get("max_chars", 12000)), 30000)))
-def site_contacts(a): return run("sitecontacts", a["site"], "--pages", str(min(int(a.get("pages", 15)), 30)), timeout=150)
+def read_page(a):
+    """The article, not the site's menus: text starts a few lines above the first real paragraph. With find, only the
+    passages around those words."""
+    raw = run("readpage", a["url"], "--max", "80000"); limit = min(int(a.get("max_chars", 8000)), 30000)
+    head, _, body = raw.partition("\n"); lines = body.split("\n")
+    if not head.startswith("[readpage] status=ok"): return raw + "  (dazl could not read this page; use another source for this fact)"
+    find = (a.get("find") or "").strip()
+    if find:
+        hits = [i for i, l in enumerate(lines) if find.lower() in l.lower()][:6]
+        if not hits: return head + f"\n'{find}' is not on this page."
+        return head + "\n" + "\n...\n".join("\n".join(lines[max(0, i - 3):i + 4]) for i in hits)[:limit]
+    first = next((i for i, l in enumerate(lines) if i > 0 and len(l.strip()) >= 160), 0)
+    start = max(0, first - 12)
+    title = lines[0].strip() if lines else ""
+    return (head + "\n" + (title + "\n[menus skipped]\n" if start else "") + "\n".join(lines[start:]))[:limit]
+
+def site_contacts(a):
+    out = run("sitecontacts", a["site"], "--pages", str(min(int(a.get("pages", 15)), 30)), timeout=150)
+    if '"pages_read": 0' in out: out += "\nNo page could be read: the site refuses automated readers or the address is wrong. Try the exact address with www, or read its contact page with read_page."
+    return out
+
+MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+def date_spellings(d):
+    """How a page may print this date."""
+    m, mon, day, y = MONTHS[d.month - 1], MONTHS[d.month - 1][:3], d.day, d.year
+    out = []
+    for name in (m, mon, mon + ".") + (("Sept", "Sept.") if d.month == 9 else ()):
+        out += [f"{name} {day}, {y}", f"{name} {day} {y}", f"{day} {name} {y}", f"{day} {name}, {y}", f"{name} {day:02d}, {y}", f"{day:02d} {name} {y}",
+                f"{name} {day}th, {y}", f"{name} {day}st, {y}", f"{name} {day}nd, {y}", f"{name} {day}rd, {y}"]
+    return out + [d.isoformat(), f"{d.month}/{day}/{y}", f"{day}/{d.month}/{y}", f"{d.month:02d}/{day:02d}/{y}", f"{day:02d}/{d.month:02d}/{y}", f"{day:02d}.{d.month:02d}.{y}", f"{y}/{d.month:02d}/{day:02d}"]
+
+def on_page(url, texts):
+    """Which of these texts are literally on the page (dazl's proof check), or None when the page cannot be read."""
+    args = [url]
+    for t in texts: args += ["--has", t]
+    r = last_json(run("checkproof", *args))
+    return None if not r or r.get("page") != "ok" else r.get("has", {})
 def check_email(a): return run("checkemail", a["email"], timeout=60)
 
 def save_lead(a):
@@ -38,10 +73,30 @@ def save_lead(a):
     except Exception: return {"saved": False, "refused": "evidence_date must be YYYY-MM-DD, read from the page"}
     age = (datetime.date.today() - when).days
     if age > MAX_AGE_DAYS or age < -1: return {"saved": False, "refused": f"the evidence is {age} days old; dazl keeps reasons from the last {MAX_AGE_DAYS} days"}
+    quote = " ".join(a["evidence_quote"].split())
+    if len(quote.split()) < 8 or len(quote) < 40: return {"saved": False, "refused": "the quote must be the full sentence that states the reason (at least 8 words), copied from the page"}
+    if len(a["company"].strip()) < 3: return {"saved": False, "refused": "give the company's full name"}
     proof = last_json(run("checkproof", a["evidence_url"], "--company", a["company"], "--quote", a["evidence_quote"]))
     if not proof or proof.get("page") != "ok": return {"saved": False, "refused": "dazl could not read the evidence page", "check": proof}
     if not proof.get("quote_on_page"): return {"saved": False, "refused": "the quote is not on the page as written; copy it exactly from read_page", "check": proof}
     if not proof.get("company_on_page"): return {"saved": False, "refused": "the company's name is not on the evidence page", "check": proof}
+    printed = (a.get("date_as_printed") or "").strip()
+    seen = on_page(a["evidence_url"], date_spellings(when) + ([printed] if printed else [])) or {}
+    if printed and seen.get(printed) and not (str(when.year) in printed or MONTHS[when.month - 1][:3].lower() in printed.lower()):
+        return {"saved": False, "refused": "date_as_printed is on the page but does not name the month or year of evidence_date"}
+    if not any(seen.values()):
+        return {"saved": False, "refused": f"the date {when.isoformat()} is not printed on the evidence page. Read the date from the page text; if it is printed in an unusual form, pass it exactly in date_as_printed. No printed date, no lead."}
+    shown = []
+    for c in a.get("conditions") or []:
+        cq, cu = " ".join(str(c.get("shown_by") or "").split()), (c.get("url") or a["evidence_url"])
+        if len(cq) < 8: return {"saved": False, "refused": f"condition '{c.get('condition')}': give the words from a page that show it"}
+        got = on_page(cu, [cq])
+        if not got or not got.get(cq): return {"saved": False, "refused": f"condition '{c.get('condition')}': the words given are not on {cu}"}
+        shown.append({"condition": c.get("condition"), "shown_by": cq, "url": cu})
+    phone, phone_src = (a.get("phone") or "").strip(), (a.get("phone_source_url") or "").strip()
+    if phone:
+        pr = last_json(run("checkproof", phone_src or a["evidence_url"], "--phone", phone)) or {}
+        if not pr.get("phone_on_page"): return {"saved": False, "refused": "the phone number is not on the page given in phone_source_url"}
     email, email_state = (a.get("email") or "").strip(), "none"
     if email:
         src = (a.get("email_source_url") or "").strip()
@@ -53,9 +108,11 @@ def save_lead(a):
             else: return {"saved": False, "refused": f"the email is not on the page given and its mail server answered '{box}'. Save the lead without an email, or find a published one with site_contacts."}
     leads = [l for l in load() if not (l["company"].lower() == a["company"].lower() and l["evidence_url"] == a["evidence_url"])]
     lead = {k: a.get(k) for k in ("company", "website", "person", "role", "evidence_url", "evidence_quote", "evidence_date", "why_now", "opener", "request")}
-    lead.update({"email": email or None, "email_confirmed": email_state, "checked_at": time.strftime("%Y-%m-%d %H:%M"), "checks": {"quote_on_page": True, "company_on_page": True}})
+    lead.update({"phone": phone or None, "phone_source_url": (phone_src or a["evidence_url"]) if phone else None, "conditions_shown": shown, "email": email or None, "email_confirmed": email_state, "checked_at": time.strftime("%Y-%m-%d %H:%M"), "checks": {"quote_on_page": True, "company_on_page": True, "date_on_page": True, "conditions_checked": len(shown)}})
     leads.append(lead); keep(leads)
-    return {"saved": True, "email_confirmed": email_state, "leads_saved": len(leads)}
+    out = {"saved": True, "email_confirmed": email_state, "conditions_checked": len(shown), "leads_saved": len(leads)}
+    if not shown: out["warning"] = "no condition from the request was checked; tell the person this lead's place and trade are unverified, or save it again with conditions"
+    return out
 
 def my_leads(a):
     leads = load()
@@ -63,7 +120,7 @@ def my_leads(a):
 
 def export_leads(a):
     leads = load(); path = os.path.join(HOME, "leads-" + time.strftime("%Y%m%d-%H%M") + ".csv"); os.makedirs(HOME, exist_ok=True)
-    cols = ["company", "website", "person", "role", "email", "email_confirmed", "evidence_date", "evidence_quote", "evidence_url", "why_now", "opener", "checked_at"]
+    cols = ["company", "website", "person", "role", "email", "email_confirmed", "phone", "evidence_date", "evidence_quote", "evidence_url", "why_now", "opener", "checked_at"]
     with open(path, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore"); w.writeheader(); w.writerows(leads)
     return {"file": path, "leads": len(leads)}
@@ -71,12 +128,14 @@ def export_leads(a):
 S = lambda **p: {"type": "object", "properties": {k: v for k, (v, _) in p.items()}, "required": [k for k, (_, need) in p.items() if need]}
 T = {"type": "string"}
 TOOLS = {
- "read_page": (read_page, "Read one public web page and return its text, exactly as dazl will check it. Copy quotes from this text.", S(url=(T, True), max_chars=({"type": "integer"}, False))),
+ "read_page": (read_page, "Read one public web page and return its text, exactly as dazl will check it. Copy quotes from this text.", S(url=(T, True), max_chars=({"type": "integer"}, False), find=({"type": "string", "description": "return only the passages containing these words"}, False))),
  "site_contacts": (site_contacts, "Read a company's own website and return every email address and phone number it publishes, each with the page it is on.", S(site=(T, True), pages=({"type": "integer"}, False))),
  "check_email": (check_email, "Ask an address's own mail server whether that mailbox exists, without sending anything. Answers exists, not_found, accepts_all or unknown.", S(email=(T, True))),
- "save_lead": (save_lead, "Keep a lead. dazl re-reads evidence_url and refuses the lead unless the company and the exact quote are on that page and the date is within 45 days; an email is kept only if it is on email_source_url or its mail server confirms the mailbox.",
+ "save_lead": (save_lead, "Keep a lead. dazl re-reads evidence_url and refuses the lead unless the company, the full quoted sentence and the date are all printed on that page and the date is within 45 days. Each condition of the request (place, trade, size) is checked against the words you give for it. An email is kept only if it is on email_source_url or its mail server confirms the mailbox; a phone only if it is on phone_source_url.",
                S(company=(T, True), evidence_url=(T, True), evidence_quote=(T, True), evidence_date=({"type": "string", "description": "YYYY-MM-DD, from the page"}, True), why_now=(T, True),
-                 website=(T, False), person=(T, False), role=(T, False), email=(T, False), email_source_url=(T, False), opener=(T, False), request=(T, False))),
+                 date_as_printed=({"type": "string", "description": "the date exactly as the page prints it, when unusual"}, False),
+                 conditions=({"type": "array", "description": "one per condition in the request", "items": {"type": "object", "properties": {"condition": T, "shown_by": {"type": "string", "description": "words copied from a page that show it"}, "url": {"type": "string", "description": "that page; default evidence_url"}}, "required": ["condition", "shown_by"]}}, False),
+                 phone=(T, False), phone_source_url=(T, False), website=(T, False), person=(T, False), role=(T, False), email=(T, False), email_source_url=(T, False), opener=(T, False), request=(T, False))),
  "my_leads": (my_leads, "The leads dazl has checked and kept for this person, oldest first.", S(last=({"type": "integer"}, False))),
  "export_leads": (export_leads, "Write every kept lead to a spreadsheet file (CSV) on this computer and return its path.", S()),
 }
@@ -85,7 +144,7 @@ def answer(msg):
     m, i = msg.get("method"), msg.get("id")
     if m == "initialize":
         return {"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": msg.get("params", {}).get("protocolVersion", "2024-11-05"),
-                "capabilities": {"tools": {}}, "serverInfo": {"name": "dazl", "version": "0.1.0"}}}
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "dazl", "version": "0.2.0"}}}
     if m == "tools/list":
         return {"jsonrpc": "2.0", "id": i, "result": {"tools": [{"name": n, "description": d, "inputSchema": s} for n, (_, d, s) in TOOLS.items()]}}
     if m == "tools/call":

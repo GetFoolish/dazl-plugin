@@ -13,13 +13,21 @@ once `save_lead` accepts it; never present one that was refused or never saved.
 3. Search for dated public signs from the last 45 days that the timing is right: a hire, an opening, a funding round,
    a move, a tender, a stated plan, a complaint. Aim for the number they asked for (default 5); look at three times
    as many.
-4. For each candidate, call `read_page` on the page carrying the sign. Copy the quote exactly from what it returns.
-   Take the date from the page text. No date, or older than 45 days: drop it.
-5. Every condition in the request (place, size, trade) must be shown by something you read. Otherwise drop it.
-6. Call `site_contacts` on the company's own website for a published email. Never guess or build an address.
-   For a named person's address you found published, `check_email` says whether the mailbox exists.
-7. Call `save_lead`. dazl re-reads the page and refuses the lead if the company or the quote is not on it. If it is
-   refused, fix it from the page or drop it; do not argue with the check.
+   Where to look, by kind of sign: openings and moves in local business and neighbourhood press, the company's own
+   news page, building permits and licence applications; hiring on the company's careers page and job boards;
+   funding and acquisitions in trade press and press-release wires; tenders on public procurement sites; requests
+   for help in public forums and community groups. Search each kind separately, with the place and the month.
+   Prefer the company's own page over a report about it. Skip directories, for-sale listings and anything undated.
+4. For each candidate, call `read_page` on the page carrying the sign (use `find` to jump to the company's name).
+   Copy the full sentence that states the reason, exactly. The quote must itself say what is happening (opening,
+   hiring, raising, moving): a sentence that only mentions the company is not a reason. Take the date from the
+   page text. No printed date, or older than 45 days: drop it.
+5. Every condition in the request (place, size, trade) must be shown by words you read. Pass each one to `save_lead`
+   in `conditions` with those words and their page. A condition you cannot show: drop the lead.
+6. Call `site_contacts` on the company's own website for a published email or phone. Never guess or build an
+   address. For a named person's address you found published, `check_email` says whether the mailbox exists.
+7. Call `save_lead`. dazl re-reads the pages and refuses the lead unless the company, the sentence, the date and
+   each condition are printed there. If it is refused, fix it from the page or drop it; do not argue with the check.
 8. Finish with `my_leads` and show the person the saved leads: company, the dated reason in their words, the page,
    the email and how it was confirmed, and a two-sentence opener that refers to the reason. Say how many candidates
    you dropped and why. Offer `export_leads` for a spreadsheet.
