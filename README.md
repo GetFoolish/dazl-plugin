@@ -24,6 +24,7 @@ Needs Python 3.9 or later. dazl's tools call no AI model and send your leads now
 | `site_contacts` | Lists the emails and phone numbers a company's own site publishes |
 | `check_email` | Asks the address's mail server whether the mailbox exists, sending nothing |
 | `save_lead` | Re-reads the evidence and keeps the lead, or refuses it and says why |
+| `save_record` | Keeps a dated public record (permit, licence, tender) once its address, wording and date are found on the record itself |
 | `my_leads`, `export_leads` | Your kept leads, and a CSV of them |
 
 dazl does not contact anyone. Writing to a lead is your decision.

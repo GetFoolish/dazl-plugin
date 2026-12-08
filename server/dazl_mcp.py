@@ -32,7 +32,10 @@ def read_page(a):
     passages around those words."""
     raw = run("readpage", a["url"], "--max", "80000"); limit = min(int(a.get("max_chars", 8000)), 30000)
     head, _, body = raw.partition("\n"); lines = body.split("\n")
-    if not head.startswith("[readpage] status=ok"): return raw + "  (dazl could not read this page; use another source for this fact)"
+    if not head.startswith("[readpage] status=ok"):
+        data = data_text(a["url"])
+        if data: return "[dazl] read as data, " + str(len(data)) + " characters\n" + data[:min(int(a.get("max_chars", 8000)), 30000)]
+        return raw + "  (dazl could not read this page; use another source for this fact)"
     find = (a.get("find") or "").strip()
     if find:
         hits = [i for i, l in enumerate(lines) if find.lower() in l.lower()][:6]
@@ -133,6 +136,72 @@ def save_lead(a):
     leads.append(lead); keep(leads)
     return {"saved": True, "sign": sign, "email_confirmed": email_state, "conditions_checked": len(shown), "leads_saved": len(leads)}
 
+sys.path.insert(0, BIN)
+import safefetch, urllib.request
+
+def data_text(url):
+    """The text of a data file or data answer (JSON, CSV, XML, plain text) at a public address, or None. JSON is
+    flattened to its values, one per line, so what the record prints can be found as written."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 dazl-record-check", "Accept": "application/json, text/csv, text/plain, */*"})
+        with safefetch.open(req, timeout=30) as r: raw = r.read(3_000_000).decode(r.headers.get_content_charset() or "utf-8", "replace")
+    except Exception: return None
+    try: doc = json.loads(raw)
+    except Exception: return raw
+    out = []
+    def walk(x, key=""):
+        if isinstance(x, dict): [walk(v, k) for k, v in x.items()]
+        elif isinstance(x, list): [walk(v, key) for v in x]
+        elif x is not None: out.append(f"{key}: {x}")
+    walk(doc); return "\n".join(out)
+
+def on_record(url, texts):
+    """Which texts are printed at the address: dazl's page check first, then the address read as data."""
+    got = on_page(url, texts)
+    if got is not None and any(got.values()): return got
+    body = data_text(url)
+    if not body: return got
+    flat = " ".join(body.split()).lower()
+    return {t: " ".join(t.split()).lower() in flat for t in texts}
+
+RECORDS = ("permit", "licence", "tender", "filing", "registration", "planning application")
+
+def save_record(a):
+    """A lead that is a dated public record (a permit, licence, tender): there may be no company name and no sentence,
+    so the check is that the record's subject, its wording and its date are all printed on the record's own page."""
+    missing = [k for k in ("record_type", "subject", "record_url", "record_text", "record_date", "why_now") if not str(a.get(k) or "").strip()]
+    if missing: return {"saved": False, "refused": "missing: " + ", ".join(missing)}
+    if a["record_type"] not in RECORDS: return {"saved": False, "refused": "record_type must be one of: " + ", ".join(RECORDS)}
+    try: when = datetime.date.fromisoformat(a["record_date"][:10])
+    except Exception: return {"saved": False, "refused": "record_date must be YYYY-MM-DD, read from the record"}
+    age = (datetime.date.today() - when).days
+    if age > MAX_AGE_DAYS or age < -1: return {"saved": False, "refused": f"the record is {age} days old; dazl keeps records from the last {MAX_AGE_DAYS} days"}
+    subject, text = " ".join(a["subject"].split()), " ".join(a["record_text"].split())
+    if len(subject) < 6: return {"saved": False, "refused": "subject must be the address or reference number exactly as the record prints it"}
+    if len(text.split()) < 3: return {"saved": False, "refused": "record_text must be the record's own description of the work or need (at least 3 words), copied exactly"}
+    printed = (a.get("date_as_printed") or "").strip()
+    seen = on_record(a["record_url"], [subject, text] + date_spellings(when) + ([printed] if printed else []))
+    if seen is None: return {"saved": False, "refused": "dazl could not read the record page; give the address of the record itself (a page or a data file that prints it)"}
+    if not seen.get(subject): return {"saved": False, "refused": "the subject is not printed on the record page as given"}
+    if not seen.get(text): return {"saved": False, "refused": "record_text is not printed on the record page as given"}
+    if not any(v for k, v in seen.items() if k not in (subject, text)): return {"saved": False, "refused": f"the date {when.isoformat()} is not printed on the record page; pass it exactly as printed in date_as_printed"}
+    shown = []
+    for c in a.get("conditions") or []:
+        cq, cu = " ".join(str(c.get("shown_by") or "").split()), (c.get("url") or a["record_url"])
+        got = on_record(cu, [cq]) if len(cq) >= 4 else None
+        if not got or not got.get(cq): return {"saved": False, "refused": f"condition '{c.get('condition')}': the words given are not on {cu}"}
+        shown.append({"condition": c.get("condition"), "shown_by": cq, "url": cu})
+    if not (shown or a.get("request_has_no_conditions") is True):
+        return {"saved": False, "refused": "pass each condition of the request in conditions, with the words from the record that show it"}
+    leads = [l for l in load() if not (l.get("subject") == subject and l["evidence_url"] == a["record_url"])]
+    leads.append({"sign": a["record_type"], "company": a.get("company") or subject, "subject": subject, "evidence_url": a["record_url"], "evidence_quote": text,
+                  "evidence_date": when.isoformat(), "why_now": a["why_now"], "opener": a.get("opener"), "request": a.get("request"), "website": None, "person": None, "role": None,
+                  "email": None, "email_confirmed": "none", "phone": None, "conditions_shown": shown, "checked_at": time.strftime("%Y-%m-%d %H:%M"),
+                  "checks": {"subject_on_record": True, "text_on_record": True, "date_on_record": True, "conditions_checked": len(shown)}})
+    keep(leads)
+    return {"saved": True, "kind": a["record_type"], "conditions_checked": len(shown), "leads_saved": len(leads),
+            "note": "a record names a place or reference, not a buyer. Tell the person who to ask for, or find the applicant and add a normal lead."}
+
 def my_leads(a):
     leads = load()
     return {"count": len(leads), "with_confirmed_email": sum(1 for l in leads if l.get("email")), "leads": leads[-int(a.get("last", 50)):]}
@@ -157,6 +226,11 @@ TOOLS = {
                  date_as_printed=({"type": "string", "description": "the date exactly as the page prints it, when unusual"}, False),
                  conditions=({"type": "array", "description": "one per condition in the request", "items": {"type": "object", "properties": {"condition": T, "shown_by": {"type": "string", "description": "words copied from a page that show it"}, "url": {"type": "string", "description": "that page; default evidence_url"}}, "required": ["condition", "shown_by"]}}, False),
                  phone=(T, False), phone_source_url=(T, False), website=(T, False), person=(T, False), role=(T, False), email=(T, False), email_source_url=(T, False), opener=(T, False), request=(T, False))),
+ "save_record": (save_record, "Keep a lead that is a dated public record instead of an announcement: a building permit, licence application, tender or filing. dazl re-reads record_url and refuses it unless the subject (address or reference), the record's own wording and its date are all printed there, within 45 days.",
+               S(record_type=({"type": "string", "enum": list(RECORDS)}, True), subject=({"type": "string", "description": "address or reference number, exactly as printed"}, True), record_url=(T, True),
+                 record_text=({"type": "string", "description": "the record's own description, copied exactly"}, True), record_date=({"type": "string", "description": "YYYY-MM-DD"}, True), why_now=(T, True),
+                 date_as_printed=(T, False), company=(T, False), opener=(T, False), request=(T, False), request_has_no_conditions=({"type": "boolean"}, False),
+                 conditions=({"type": "array", "items": {"type": "object", "properties": {"condition": T, "shown_by": T, "url": T}, "required": ["condition", "shown_by"]}}, False))),
  "my_leads": (my_leads, "The leads dazl has checked and kept for this person, oldest first.", S(last=({"type": "integer"}, False))),
  "export_leads": (export_leads, "Write every kept lead to a spreadsheet file (CSV) on this computer and return its path.", S()),
 }
@@ -165,7 +239,7 @@ def answer(msg):
     m, i = msg.get("method"), msg.get("id")
     if m == "initialize":
         return {"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": msg.get("params", {}).get("protocolVersion", "2024-11-05"),
-                "capabilities": {"tools": {}}, "serverInfo": {"name": "dazl", "version": "0.3.0"}}}
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "dazl", "version": "0.4.0"}}}
     if m == "tools/list":
         return {"jsonrpc": "2.0", "id": i, "result": {"tools": [{"name": n, "description": d, "inputSchema": s} for n, (_, d, s) in TOOLS.items()]}}
     if m == "tools/call":

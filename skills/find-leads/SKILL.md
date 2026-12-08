@@ -28,6 +28,11 @@ once `save_lead` accepts it; never present one that was refused or never saved.
    address. For a named person's address you found published, `check_email` says whether the mailbox exists.
 7. Call `save_lead` with `sign` (the kind of reason) and `conditions`. dazl re-reads the pages and refuses the lead unless the company, the sentence, the date and
    each condition are printed there. If it is refused, fix it from the page or drop it; do not argue with the check.
+   Public records are often the earliest sign, before any announcement: a building permit for a fit-out, a licence
+   application, a tender. For trades, suppliers and local services, look there first (city open-data portals,
+   permit and licence searches, procurement sites). Keep one with `save_record`: the address or reference, the
+   record's own wording and its date, from the page or data file that prints them. Then say who to ask for at that
+   address, or find the applicant and save a normal lead too.
 8. Finish with `my_leads` and show the person the saved leads: company, the dated reason in their words, the page,
    the email and how it was confirmed, and a two-sentence opener that refers to the reason. Say how many candidates
    you dropped and why. Offer `export_leads` for a spreadsheet.
