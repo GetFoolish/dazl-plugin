@@ -58,6 +58,21 @@ def date_spellings(d):
                 f"{name} {day}th, {y}", f"{name} {day}st, {y}", f"{name} {day}nd, {y}", f"{name} {day}rd, {y}"]
     return out + [d.isoformat(), f"{d.month}/{day}/{y}", f"{day}/{d.month}/{y}", f"{d.month:02d}/{day:02d}/{y}", f"{day:02d}/{d.month:02d}/{y}", f"{day:02d}.{d.month:02d}.{y}", f"{y}/{d.month:02d}/{day:02d}"]
 
+# A reason to buy is an event. The quoted sentence must itself contain a word of the kind of event claimed, so a
+# sentence that merely mentions the company cannot stand as the reason. Word stems, matched without regard to case.
+SIGNS = {
+ "opening": ["open", "launch", "debut", "new location", "new office", "new clinic", "new store", "new branch", "new outlet", "new plant", "new facility", "new site", "coming soon", "unveil", "inaugurat", "break ground", "broke ground", "groundbreaking"],
+ "expanding": ["expan", "grow", "add ", "adding", "second location", "third location", "larger space", "new location", "scal", "double", "extend", "franchis"],
+ "moving": ["mov", "relocat", "new home", "new address", "new premises", "new space", "larger space"],
+ "hiring": ["hir", "recruit", "join", "appoint", "named", "names ", "promot", "seeking", "looking for", "vacanc", "position", "role", "welcom", "apply", "career", "job"],
+ "funding": ["rais", "fund", "invest", "round", "seed", "series ", "financ", "capital", "grant", "backed", "valuation"],
+ "acquisition": ["acqui", "merg", "bought", "buy", "purchas", "takeover", "partner"],
+ "tender": ["tender", "rfp", "request for proposal", "bid", "procure", "solicitation", "contract notice", "invitation to"],
+ "request": ["looking for", "need", "recommend", "anyone know", "seeking", "help with", "advice", "who can", "wanted", "require"],
+ "plan": ["plan", "will ", "intend", "aim", "set to", "expect", "announc", "strategy", "roadmap", "upcoming", "next year", "to build", "to launch"],
+ "problem": ["complain", "issue", "problem", "fail", "outage", "recall", "fine", "violation", "lawsuit", "breach", "delay", "struggl", "shortage"],
+}
+
 def on_page(url, texts):
     """Which of these texts are literally on the page (dazl's proof check), or None when the page cannot be read."""
     args = [url]
@@ -75,6 +90,12 @@ def save_lead(a):
     if age > MAX_AGE_DAYS or age < -1: return {"saved": False, "refused": f"the evidence is {age} days old; dazl keeps reasons from the last {MAX_AGE_DAYS} days"}
     quote = " ".join(a["evidence_quote"].split())
     if len(quote.split()) < 8 or len(quote) < 40: return {"saved": False, "refused": "the quote must be the full sentence that states the reason (at least 8 words), copied from the page"}
+    sign = (a.get("sign") or "").strip().lower()
+    if sign not in SIGNS: return {"saved": False, "refused": "say what kind of reason this is in sign: " + ", ".join(SIGNS)}
+    if not any(w in quote.lower() for w in SIGNS[sign]):
+        return {"saved": False, "refused": f"the quoted sentence does not itself state a reason of the kind '{sign}'. Quote the sentence on the page that says it happened or will happen; a sentence that only mentions the company is not a reason. If the page has no such sentence, drop the lead."}
+    if not (a.get("conditions") or a.get("request_has_no_conditions") is True):
+        return {"saved": False, "refused": "pass each condition of the request (place, trade, size) in conditions, with the words from a page that show it. Only when the request truly names no condition, set request_has_no_conditions to true."}
     if len(a["company"].strip()) < 3: return {"saved": False, "refused": "give the company's full name"}
     proof = last_json(run("checkproof", a["evidence_url"], "--company", a["company"], "--quote", a["evidence_quote"]))
     if not proof or proof.get("page") != "ok": return {"saved": False, "refused": "dazl could not read the evidence page", "check": proof}
@@ -107,12 +128,10 @@ def save_lead(a):
             if box == "exists": email_state = "mailbox confirmed by its mail server"
             else: return {"saved": False, "refused": f"the email is not on the page given and its mail server answered '{box}'. Save the lead without an email, or find a published one with site_contacts."}
     leads = [l for l in load() if not (l["company"].lower() == a["company"].lower() and l["evidence_url"] == a["evidence_url"])]
-    lead = {k: a.get(k) for k in ("company", "website", "person", "role", "evidence_url", "evidence_quote", "evidence_date", "why_now", "opener", "request")}
+    lead = {k: a.get(k) for k in ("sign", "company", "website", "person", "role", "evidence_url", "evidence_quote", "evidence_date", "why_now", "opener", "request")}
     lead.update({"phone": phone or None, "phone_source_url": (phone_src or a["evidence_url"]) if phone else None, "conditions_shown": shown, "email": email or None, "email_confirmed": email_state, "checked_at": time.strftime("%Y-%m-%d %H:%M"), "checks": {"quote_on_page": True, "company_on_page": True, "date_on_page": True, "conditions_checked": len(shown)}})
     leads.append(lead); keep(leads)
-    out = {"saved": True, "email_confirmed": email_state, "conditions_checked": len(shown), "leads_saved": len(leads)}
-    if not shown: out["warning"] = "no condition from the request was checked; tell the person this lead's place and trade are unverified, or save it again with conditions"
-    return out
+    return {"saved": True, "sign": sign, "email_confirmed": email_state, "conditions_checked": len(shown), "leads_saved": len(leads)}
 
 def my_leads(a):
     leads = load()
@@ -120,7 +139,7 @@ def my_leads(a):
 
 def export_leads(a):
     leads = load(); path = os.path.join(HOME, "leads-" + time.strftime("%Y%m%d-%H%M") + ".csv"); os.makedirs(HOME, exist_ok=True)
-    cols = ["company", "website", "person", "role", "email", "email_confirmed", "phone", "evidence_date", "evidence_quote", "evidence_url", "why_now", "opener", "checked_at"]
+    cols = ["sign", "company", "website", "person", "role", "email", "email_confirmed", "phone", "evidence_date", "evidence_quote", "evidence_url", "why_now", "opener", "checked_at"]
     with open(path, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore"); w.writeheader(); w.writerows(leads)
     return {"file": path, "leads": len(leads)}
@@ -133,6 +152,8 @@ TOOLS = {
  "check_email": (check_email, "Ask an address's own mail server whether that mailbox exists, without sending anything. Answers exists, not_found, accepts_all or unknown.", S(email=(T, True))),
  "save_lead": (save_lead, "Keep a lead. dazl re-reads evidence_url and refuses the lead unless the company, the full quoted sentence and the date are all printed on that page and the date is within 45 days. Each condition of the request (place, trade, size) is checked against the words you give for it. An email is kept only if it is on email_source_url or its mail server confirms the mailbox; a phone only if it is on phone_source_url.",
                S(company=(T, True), evidence_url=(T, True), evidence_quote=(T, True), evidence_date=({"type": "string", "description": "YYYY-MM-DD, from the page"}, True), why_now=(T, True),
+                 sign=({"type": "string", "enum": list(SIGNS), "description": "the kind of reason the quoted sentence states"}, True),
+                 request_has_no_conditions=({"type": "boolean"}, False),
                  date_as_printed=({"type": "string", "description": "the date exactly as the page prints it, when unusual"}, False),
                  conditions=({"type": "array", "description": "one per condition in the request", "items": {"type": "object", "properties": {"condition": T, "shown_by": {"type": "string", "description": "words copied from a page that show it"}, "url": {"type": "string", "description": "that page; default evidence_url"}}, "required": ["condition", "shown_by"]}}, False),
                  phone=(T, False), phone_source_url=(T, False), website=(T, False), person=(T, False), role=(T, False), email=(T, False), email_source_url=(T, False), opener=(T, False), request=(T, False))),
@@ -144,7 +165,7 @@ def answer(msg):
     m, i = msg.get("method"), msg.get("id")
     if m == "initialize":
         return {"jsonrpc": "2.0", "id": i, "result": {"protocolVersion": msg.get("params", {}).get("protocolVersion", "2024-11-05"),
-                "capabilities": {"tools": {}}, "serverInfo": {"name": "dazl", "version": "0.2.0"}}}
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "dazl", "version": "0.3.0"}}}
     if m == "tools/list":
         return {"jsonrpc": "2.0", "id": i, "result": {"tools": [{"name": n, "description": d, "inputSchema": s} for n, (_, d, s) in TOOLS.items()]}}
     if m == "tools/call":

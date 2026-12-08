@@ -26,7 +26,7 @@ once `save_lead` accepts it; never present one that was refused or never saved.
    in `conditions` with those words and their page. A condition you cannot show: drop the lead.
 6. Call `site_contacts` on the company's own website for a published email or phone. Never guess or build an
    address. For a named person's address you found published, `check_email` says whether the mailbox exists.
-7. Call `save_lead`. dazl re-reads the pages and refuses the lead unless the company, the sentence, the date and
+7. Call `save_lead` with `sign` (the kind of reason) and `conditions`. dazl re-reads the pages and refuses the lead unless the company, the sentence, the date and
    each condition are printed there. If it is refused, fix it from the page or drop it; do not argue with the check.
 8. Finish with `my_leads` and show the person the saved leads: company, the dated reason in their words, the page,
    the email and how it was confirmed, and a two-sentence opener that refers to the reason. Say how many candidates
