@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""checkproof <url> [--company "<name>"] [--quote "<sentence copied from the page>"] [--person "<name>"] [--email a@b.c] [--phone "<number>"] [--has "<text>" ...] [--link <web address> ...] [--tie <address> --to "<name>" ...]
+Re-reads the page and reports, as JSON, which of the given strings literally appear on it, and whether the
+email's domain is set up to receive mail. It makes no judgement about meaning: only whether the page is live,
+the text is there and the mail domain exists."""
+import json, os, sys
+
+class p:
+    pass
+
+# ---- page reading (standard library only) ----
+import safefetch   # beside this script
+import html, json, os, re, sys, unicodedata, urllib.parse, urllib.request, urllib.error
+
+LINKS = []   # link and form targets found in the page source when it was read directly
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+
+def _cf(hexs):
+    try:
+        b = bytes.fromhex(hexs); return "".join(chr(c ^ b[0]) for c in b[1:])
+    except Exception:
+        return ""
+
+def to_text(raw):
+    linked = [urllib.parse.unquote(html.unescape(m.group(2))).strip() for m in re.finditer(r'(?i)href\s*=\s*["\'](mailto|tel):([^"\'?]+)', raw)]
+    linked += [_cf(m.group(1)) for m in re.finditer(r'(?:data-cfemail="|/cdn-cgi/l/email-protection#)([0-9a-fA-F]+)', raw)]
+    tail = ("\n[in links on this page] " + " ; ".join(dict.fromkeys(x for x in linked if x))) if any(linked) else ""
+    return _to_text(raw) + tail
+
+def _to_text(raw):
+    raw = re.sub(r"(?is)<(script|style|noscript|svg|template)\b.*?</\1>", " ", raw)
+    raw = re.sub(r"(?i)<br\s*/?>|</(p|div|li|tr|h[1-6]|section|article|td|th)>", "\n", raw)
+    raw = re.sub(r"(?s)<[^>]+>", " ", raw)
+    raw = html.unescape(raw)
+    raw = re.sub(r"[ \t\r\f\v]+", " ", raw)
+    return re.sub(r"\n\s*\n+", "\n", raw).strip()
+
+def direct(url, timeout=20):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "*"})
+    with safefetch.open(req, timeout=timeout) as r:   # public web addresses only, checked again at every redirect
+        ctype = r.headers.get("content-type", "")
+        body = r.read(3_000_000)
+        charset = r.headers.get_content_charset() or "utf-8"
+        raw = body.decode(charset, "replace")
+        LINKS.extend(urllib.parse.urljoin(url, html.unescape(m.group(1)).strip()) for m in re.finditer(r'(?i)(?:href|action)\s*=\s*["\']([^"\'#][^"\']*)', raw))
+        return r.status, to_text(raw) if "html" in ctype or "text" in ctype or not ctype else ""
+
+def via_tinyfish(url, timeout=40):
+    key = os.environ.get("TINYFISH_API_KEY")
+    if not key or safefetch.refusal(url):   # an address this service will not fetch is not handed to another reader either
+        return None
+    req = urllib.request.Request("https://api.fetch.tinyfish.ai", method="POST",
+        data=json.dumps({"urls": [url], "format": "markdown"}).encode(),
+        headers={"X-API-Key": key, "content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        res = (json.loads(r.read().decode("utf-8", "replace")).get("results") or [])
+    return res[0].get("text") if res and isinstance(res[0].get("text"), str) else None
+
+def read(url):
+    """Returns (status, text, how). status: 'ok', 'gone' (404/410), 'blocked' (could not be read)."""
+    note, thin = "", ""
+    try:
+        code, text = direct(url)
+        if len(text) > 400:
+            return "ok", text, "direct"
+        thin, note = text, f"direct read returned {len(text)} characters"
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410):
+            return "gone", "", f"HTTP {e.code}"
+        note = f"HTTP {e.code}"
+    except Exception as e:
+        note = type(e).__name__
+    try:
+        text = via_tinyfish(url)
+        if text and len(text) > len(thin):
+            return "ok", text, "tinyfish"
+    except Exception as e:
+        note += f"; tinyfish {type(e).__name__}"
+    if len(thin) >= 20:
+        return "ok", thin, "direct (short page)"
+    return "blocked", "", note
+
+def norm(s):
+    """Fold case, accents-preserving width/compat forms, quotes, dashes and whitespace so a literal match
+    does not depend on typography. No language knowledge is used."""
+    s = unicodedata.normalize("NFKC", s).casefold()
+    s = s.translate(str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "–": "-", "—": "-", " ": " "}))
+    s = re.sub(r"[*_`#>|\[\]()]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+for _n in ('read','norm'):
+    setattr(p, _n, staticmethod(globals()[_n]))
+
+a = sys.argv[1:]
+if not a or a[0].startswith("--"):
+    print(__doc__); sys.exit(2)
+def opt(n):
+    return a[a.index(n) + 1] if n in a and a.index(n) + 1 < len(a) else None
+status, text, how = p.read(a[0])
+page = p.norm(text)
+def on_page(s):
+    return None if s is None else (p.norm(s) in page if status == "ok" and p.norm(s) else False)
+quote = opt("--quote")
+# A long quote may differ by a stray character; also accept every 8-word window of it being present.
+def quote_found(q):
+    if q is None: return None
+    if on_page(q): return True
+    w = p.norm(q).split()
+    if status != "ok" or len(w) < 10: return False
+    wins = [" ".join(w[i:i + 8]) for i in range(0, len(w) - 7)]
+    return sum(x in page for x in wins) >= max(1, int(len(wins) * 0.8))
+def phone_found(ph):
+    if ph is None: return None
+    d = re.sub(r"\D", "", ph)
+    if status != "ok" or len(d) < 7: return False
+    return d[-8:] in re.sub(r"[\s().\-\u2010-\u2015/]", "", unicodedata.normalize("NFKC", text))
+def mail_domain(addr):
+    """True when the address's domain publishes a mail server (MX), False when it has none, None when unknown."""
+    if not addr or "@" not in addr: return None
+    try:
+        req = urllib.request.Request("https://cloudflare-dns.com/dns-query?" + urllib.parse.urlencode({"name": addr.rsplit("@", 1)[1], "type": "MX"}), headers={"accept": "application/dns-json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            j = json.loads(r.read().decode())
+        if j.get("Status") == 3: return False
+        return any(x.get("type") == 15 for x in j.get("Answer") or []) if j.get("Status") == 0 else None
+    except Exception:
+        return None
+def _fold(x):
+    x = unicodedata.normalize("NFKD", x).casefold()
+    return re.sub(r"\s+", " ", "".join(c for c in x if not unicodedata.combining(c)))
+
+def email_tie(addr, names):
+    """Is this address the one the page prints for this person? Two ways to be tied, neither needing any language:
+    the address itself contains part of the person's name, or, of all addresses on the page, this is the one
+    printed nearest to the person's name and within 250 characters of it."""
+    if status != "ok" or not addr or not names:
+        return {"tied": False, "how": "page not read or nothing to compare"}
+    t = _fold(text)
+    addr = addr.strip().lower()
+    spots = [(m.start(), m.group(0).strip(".")) for m in re.finditer(r"[a-z0-9._%+\-]{1,64}@(?:[a-z0-9\-]+\.)+[a-z]{2,}", t)]
+    if not any(a == addr for _, a in spots):
+        return {"tied": False, "how": "the address is not on this page"}
+    best = None
+    for name in names:
+        toks = [k for k in re.split(r"[\s.,'\-]+", _fold(name)) if len(k) > 1]
+        if not toks: continue
+        if any(len(k) > 2 and k in addr.split("@")[0] for k in toks):
+            return {"tied": True, "how": "the address contains part of the person's name"}
+        anchor = max(toks, key=len)
+        for m in re.finditer(re.escape(anchor), t):
+            lo, hi = max(0, m.start() - 60), m.end() + 60
+            if not all(k in t[lo:hi] for k in toks): continue
+            near = min(spots, key=lambda sp: abs(sp[0] - m.start()))
+            d = abs(near[0] - m.start())
+            if best is None or d < best[0]:
+                best = (d, near[1])
+    if best is None:
+        return {"tied": False, "how": "the person's name is not on this page"}
+    if best[1] == addr and best[0] <= 250:
+        return {"tied": True, "how": f"nearest address to the person's name ({best[0]} characters away)"}
+    if best[1] != addr:
+        return {"tied": False, "how": "a different address is printed nearest to the person's name; this one appears to belong to someone else"}
+    return {"tied": False, "how": f"the address is {best[0]} characters from the person's name, too far to tie it to them"}
+
+# --tie <address> with one or more --to "<name>": whether the page prints that address for that person.
+tie_addr = opt("--tie")
+tie_names = [a[i + 1] for i, x in enumerate(a) if x == "--to" and i + 1 < len(a)]
+tie = email_tie(tie_addr, tie_names) if tie_addr else None
+
+def _linkkey(u):
+    q = urllib.parse.urlparse(u.strip() if "://" in u else "https://" + u.strip())
+    return (q.netloc.lower().removeprefix("www."), urllib.parse.unquote(q.path).rstrip("/"), q.query)
+
+def link_found(u):
+    """True when this web address is printed on the page or is the target of a link or form on it."""
+    if status != "ok" or not u or not u.strip(): return False
+    k = _linkkey(u)
+    if not k[0] or "." not in k[0]: return False
+    if any(_linkkey(x) == k for x in LINKS): return True
+    bare = re.sub(r"^[a-z]+://", "", u.strip().casefold()).removeprefix("www.").rstrip("/")
+    return p.norm(bare) in page
+
+# --link <web address> may be given any number of times: printed on the page, or the target of a link or form on it.
+links = {a[i + 1]: link_found(a[i + 1]) for i, x in enumerate(a) if x == "--link" and i + 1 < len(a)}
+
+# --has "<text>" may be given any number of times: each is reported as literally on the page or not.
+has = {a[i + 1]: bool(on_page(a[i + 1])) for i, x in enumerate(a) if x == "--has" and i + 1 < len(a)}
+print(json.dumps({"url": a[0], "page": status, "read_via": how, "has": has, "links": links, "email_tie": tie,
+    "company_on_page": on_page(opt("--company")), "quote_on_page": quote_found(quote),
+    "email_on_page": on_page(opt("--email")), "email_domain_receives_mail": mail_domain(opt("--email")),
+    "person_on_page": on_page(opt("--person")), "phone_on_page": phone_found(opt("--phone"))}, ensure_ascii=False))

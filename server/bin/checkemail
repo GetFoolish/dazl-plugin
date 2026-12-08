@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""checkemail <address> [<address> ...]
+Asks each address's own mail server whether it would accept mail for that mailbox, without sending anything
+(the conversation stops before any message is transmitted). Prints one JSON object per address:
+  mailbox: "exists"      the server accepts this address and rejects a made-up one at the same domain
+           "not_found"   the server rejects this address
+           "accepts_all" the server accepts any address at this domain, so this one cannot be confirmed
+           "unknown"     the server would not say (blocked, greylisted, timed out, no mail server reachable)
+"""
+import json, random, re, smtplib, socket, string, sys, urllib.parse, urllib.request
+
+import os
+import safefetch   # beside this script
+
+class _PublicOnly(smtplib.SMTP):
+    """A mail server's name comes from a domain's public records, which anyone can point anywhere: connect only to a
+    public address, and to the address that was checked."""
+    def _get_socket(self, host, port, timeout):
+        return socket.create_connection((safefetch.checked_address(host, port), port), timeout, self.source_address)
+def _doh(name, rtype):
+    req = urllib.request.Request("https://cloudflare-dns.com/dns-query?" + urllib.parse.urlencode({"name": name, "type": rtype}), headers={"accept": "application/dns-json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read().decode())
+
+def _helo():
+    """Mail servers hang up on a greeting that is not a real host name, so greet as this machine's public name."""
+    if os.environ.get("CHECKEMAIL_HELO"):
+        return os.environ["CHECKEMAIL_HELO"]
+    try:
+        with urllib.request.urlopen("https://api.ipify.org", timeout=8) as r:
+            ip = r.read().decode().strip()
+        ptr = [a["data"].rstrip(".") for a in _doh(".".join(reversed(ip.split("."))) + ".in-addr.arpa", "PTR").get("Answer") or [] if a.get("type") == 12]
+        if ptr:
+            return ptr[0]
+    except Exception:
+        pass
+    return socket.getfqdn()
+
+HELO = _helo()
+FROM = "verify@" + HELO
+
+def mx_hosts(domain):
+    j = _doh(domain, "MX")
+    if j.get("Status") == 3:
+        return []
+    out = []
+    for a in j.get("Answer") or []:
+        if a.get("type") == 15:
+            pref, host = a["data"].split(None, 1)
+            out.append((int(pref), host.rstrip(".")))
+    return [h for _, h in sorted(out)]
+
+def rcpt(host, addresses):
+    """One connection; returns {address: (code, text)} or raises."""
+    s = _PublicOnly(host, 25, local_hostname=HELO, timeout=20)
+    try:
+        s.ehlo()
+        if s.has_extn("starttls"):
+            try:
+                s.starttls(); s.ehlo()
+            except Exception:
+                pass
+        code, msg = s.mail(FROM)
+        if code >= 400:
+            raise RuntimeError(f"MAIL FROM refused {code}")
+        res = {}
+        for a in addresses:
+            c, m = s.rcpt(a)
+            res[a] = (c, " ".join((m.decode("utf-8", "replace") if isinstance(m, bytes) else str(m)).split())[:160])
+        return res
+    finally:
+        try: s.quit()
+        except Exception: pass
+
+def check(addr):
+    out = {"email": addr, "mailbox": "unknown", "mail_server": None, "detail": ""}
+    if addr.count("@") != 1 or " " in addr:
+        out.update(mailbox="not_found", detail="not an email address"); return out
+    local, domain = addr.rsplit("@", 1)
+    try:
+        hosts = mx_hosts(domain)
+    except Exception as e:
+        out["detail"] = f"mail server lookup failed ({type(e).__name__})"; return out
+    if not hosts:
+        out.update(mailbox="not_found", detail="the domain publishes no mail server"); return out
+    probe = "".join(random.choice(string.ascii_lowercase) for _ in range(14)) + "-nx@" + domain
+    last = ""
+    for host in hosts[:4]:
+        out["mail_server"] = host
+        try:
+            r = rcpt(host, [addr, probe])
+        except Exception as e:
+            last = f"{type(e).__name__}: {str(e)[:100]}"; continue
+        (c1, m1), (c2, m2) = r[addr], r[probe]
+        # Decide from the reply numbers only. The three-part status code (RFC 3463) means the same thing in every
+        # language: x.1.y is about the address, x.2.1 a disabled mailbox, x.7.y a refusal on policy grounds.
+        e = re.search(r"(?<![\d.])([245])\.(\d{1,3})\.(\d{1,3})(?![\d.])", m1)
+        subject, detail_code = (int(e.group(2)), int(e.group(3))) if e else (None, None)
+        shown = f"{c1}" + (f" {e.group(0)}" if e else "")
+        if 250 <= c1 <= 251 and c2 >= 500:
+            out.update(mailbox="exists", detail=f"accepted ({shown}); a made-up address was rejected ({c2})")
+        elif 250 <= c1 <= 251 and 250 <= c2 <= 251:
+            out.update(mailbox="accepts_all", detail="the server accepts any address at this domain")
+        elif 200 <= c1 < 300:
+            out.update(mailbox="unknown", detail=f"the server would not say whether the mailbox exists ({shown}; made-up address got {c2})")
+        elif c1 >= 500 and e and e.group(1) == "5" and (subject == 1 or (subject, detail_code) == (2, 1)):
+            out.update(mailbox="not_found", detail=f"the server says this address does not exist ({shown})")
+        elif c1 >= 500 and e and e.group(1) == "5" and subject == 7:
+            out.update(mailbox="unknown", detail=f"the server refused to answer this checker ({shown})")
+        elif c1 >= 500:
+            out.update(mailbox="unknown", detail=f"rejected without saying why ({shown}); this may be a refusal of the checker, not of the mailbox")
+        else:
+            out.update(mailbox="unknown", detail=f"temporary answer ({shown})")
+        return out
+    out["detail"] = f"could not talk to the mail server ({last})"
+    return out
+
+if len(sys.argv) < 2:
+    print(__doc__); sys.exit(2)
+for a in sys.argv[1:]:
+    print(json.dumps(check(a.strip()), ensure_ascii=False))

@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""readpage <url> [--max N]
+Prints the readable text of one page (default first 12000 characters). First line says how it was read."""
+import os, sys
+
+class p:
+    pass
+
+# ---- page reading (standard library only) ----
+import safefetch   # beside this script
+import html, json, os, re, sys, unicodedata, urllib.request, urllib.error
+
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+
+def _cf(hexs):
+    try:
+        b = bytes.fromhex(hexs); return "".join(chr(c ^ b[0]) for c in b[1:])
+    except Exception:
+        return ""
+
+def to_text(raw):
+    linked = [urllib.parse.unquote(html.unescape(m.group(2))).strip() for m in re.finditer(r'(?i)href\s*=\s*["\'](mailto|tel):([^"\'?]+)', raw)]
+    linked += [_cf(m.group(1)) for m in re.finditer(r'(?:data-cfemail="|/cdn-cgi/l/email-protection#)([0-9a-fA-F]+)', raw)]
+    tail = ("\n[in links on this page] " + " ; ".join(dict.fromkeys(x for x in linked if x))) if any(linked) else ""
+    day = published(raw)
+    return _to_text(raw) + tail + (f"\n[published, from this page's own data] {day}" if day else "")
+
+_PUBLISHED_NAMES = r"article:published_time|og:published_time|datePublished|date\.issued|dc\.date\.issued|dcterms\.issued|pubdate|publishdate|publish-date|parsely-pub-date|sailthru\.date"
+
+def published(raw):
+    """The day this page says it was published, from its own data, as YYYY-MM-DD: structured data's datePublished (an
+    article) or datePosted (a job), a published-time meta tag, or a time element marked as the publication date. Never a
+    modified or updated date. Empty when the page gives none, or gives more than one: a page that lists several items
+    has no one date."""
+    found = set()
+    for tag in re.findall(r"(?is)<meta\b[^>]*>", raw):
+        if re.search(r"(?i)\b(?:property|name|itemprop)\s*=\s*[\"'](?:%s)[\"']" % _PUBLISHED_NAMES, tag):
+            m = re.search(r"(?i)\bcontent\s*=\s*[\"'](\d{4}-\d{2}-\d{2})", tag)
+            if m:
+                found.add(m.group(1))
+    for block in re.findall(r"(?is)<script\b[^>]*application/ld\+json[^>]*>(.*?)</script>", raw):
+        found.update(re.findall(r'"date(?:Published|Posted)"\s*:\s*"(\d{4}-\d{2}-\d{2})', block))
+    for tag in re.findall(r"(?is)<time\b[^>]*>", raw):
+        if re.search(r"(?i)\bitemprop\s*=\s*[\"']date(?:Published|Posted)[\"']|\bpubdate\b", tag):
+            m = re.search(r"(?i)\bdatetime\s*=\s*[\"'](\d{4}-\d{2}-\d{2})", tag)
+            if m:
+                found.add(m.group(1))
+    return found.pop() if len(found) == 1 else ""
+
+def _to_text(raw):
+    raw = re.sub(r"(?is)<(script|style|noscript|svg|template)\b.*?</\1>", " ", raw)
+    raw = re.sub(r"(?i)<br\s*/?>|</(p|div|li|tr|h[1-6]|section|article|td|th)>", "\n", raw)
+    raw = re.sub(r"(?s)<[^>]+>", " ", raw)
+    raw = html.unescape(raw)
+    raw = re.sub(r"[ \t\r\f\v]+", " ", raw)
+    return re.sub(r"\n\s*\n+", "\n", raw).strip()
+
+def direct(url, timeout=20):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "*"})
+    with safefetch.open(req, timeout=timeout) as r:   # public web addresses only, checked again at every redirect
+        ctype = r.headers.get("content-type", "")
+        body = r.read(3_000_000)
+        charset = r.headers.get_content_charset() or "utf-8"
+        return r.status, to_text(body.decode(charset, "replace")) if "html" in ctype or "text" in ctype or not ctype else ""
+
+def via_tinyfish(url, timeout=40):
+    key = os.environ.get("TINYFISH_API_KEY")
+    if not key or safefetch.refusal(url):   # an address this service will not fetch is not handed to another reader either
+        return None
+    req = urllib.request.Request("https://api.fetch.tinyfish.ai", method="POST",
+        data=json.dumps({"urls": [url], "format": "markdown"}).encode(),
+        headers={"X-API-Key": key, "content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        res = (json.loads(r.read().decode("utf-8", "replace")).get("results") or [])
+    return res[0].get("text") if res and isinstance(res[0].get("text"), str) else None
+
+def read(url):
+    """Returns (status, text, how). status: 'ok', 'gone' (404/410), 'blocked' (could not be read)."""
+    note, thin = "", ""
+    try:
+        code, text = direct(url)
+        if len(text) > 400:
+            return "ok", text, "direct"
+        thin, note = text, f"direct read returned {len(text)} characters"
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410):
+            return "gone", "", f"HTTP {e.code}"
+        note = f"HTTP {e.code}"
+    except Exception as e:
+        note = type(e).__name__
+    try:
+        text = via_tinyfish(url)
+        if text and len(text) > len(thin):
+            return "ok", text, "tinyfish"
+    except Exception as e:
+        note += f"; tinyfish {type(e).__name__}"
+    if len(thin) >= 20:
+        return "ok", thin, "direct (short page)"
+    return "blocked", "", note
+
+def norm(s):
+    """Fold case, accents-preserving width/compat forms, quotes, dashes and whitespace so a literal match
+    does not depend on typography. No language knowledge is used."""
+    s = unicodedata.normalize("NFKC", s).casefold()
+    s = s.translate(str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "–": "-", "—": "-", " ": " "}))
+    s = re.sub(r"[*_`#>|\[\]()]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+for _n in ('read','norm'):
+    setattr(p, _n, staticmethod(globals()[_n]))
+
+a = sys.argv[1:]
+if not a:
+    print(__doc__); sys.exit(2)
+mx = int(a[a.index("--max") + 1]) if "--max" in a else 12000
+status, text, how = p.read(a[0])
+print(f"[readpage] status={status} via={how} characters={len(text)}")
+print(text[:mx])
+sys.exit(0 if status == "ok" else 1)

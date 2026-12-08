@@ -1,0 +1,7 @@
+{
+  "name": "dazl",
+  "owner": { "name": "dazl" },
+  "plugins": [
+    { "name": "dazl", "source": "./", "description": "Find companies worth contacting now. Your own Claude does the research; dazl checks every lead against the live page before it is kept." }
+  ]
+}
